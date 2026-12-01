@@ -458,6 +458,27 @@ class TestPublic(TestBase):
     )
 
 
+class TestListPublic(TestBase):
+    """Lightweight test representation for listing endpoints (no question payloads)."""
+
+    id: int
+    created_date: datetime
+    modified_date: datetime
+    tags: list["TagPublic"]
+    created_by_id: int = Field(
+        title="User ID",
+        description="ID of the user who created the test.",
+    )
+    organization_id: int | None = Field(
+        title="ID of the organization",
+        description="ID of the organization to which the test belongs.",
+    )
+    status: TestStatus = Field(
+        title="Status",
+        description="Current status of the test.",
+    )
+
+
 class TestUpdate(TestBase):
     name: str | None = Field(default=None)  # type: ignore
     tag_ids: list[int] = []
@@ -479,7 +500,7 @@ class TestUpdate(TestBase):
 
 class DeleteTest(SQLModel):
     delete_success_count: int
-    delete_failure_list: list[TestPublic] | None = None
+    delete_failure_list: list[TestListPublic] | None = None
 
 
 class TestPublicLimited(TestBase):
