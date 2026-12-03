@@ -3489,11 +3489,11 @@ def test_update_test_blocks_membership_changes_after_candidate_test_exists(
 
     response = client.put(
         f"{settings.API_V1_STR}/test/{test.id}",
+        # name is allowed after an attempt, so the 409 can only come from
+        # the question membership change
         json={
             "name": test.name,
-            "is_template": False,
             "question_revision_ids": [question_revision_two.id],
-            "locale": "en-US",
         },
         headers=get_user_superadmin_token,
     )
@@ -3503,6 +3503,14 @@ def test_update_test_blocks_membership_changes_after_candidate_test_exists(
         response.json()["detail"]
         == "This test cannot be updated because candidates have already attempted it."
     )
+    # the stored questions are untouched
+    db.expire_all()
+    test_questions = db.exec(
+        select(TestQuestion).where(TestQuestion.test_id == test.id)
+    ).all()
+    assert [tq.question_revision_id for tq in test_questions] == [
+        question_revision_one.id
+    ]
 
 
 def test_update_test_blocks_pause_timer_changes_after_candidate_test_exists(
