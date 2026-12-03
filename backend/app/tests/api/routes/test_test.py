@@ -1116,14 +1116,18 @@ def test_get_tests(
         and item["tags"][0].get("tag_type", {}).get("name") == tag_type.name
         for item in data
     )
-    assert any(
-        len(item["states"]) == 1 and item["states"][0]["id"] == state_a.id
-        for item in data
-    )
-    assert any(
-        len(item["districts"]) == 1 and item["districts"][0]["id"] == district.id
-        for item in data
-    )
+    # listing is lightweight: no question payloads or location/random-tag details
+    test_data = next(item for item in data if item["id"] == test.id)
+    assert test_data["status"] is None  # templates have no status
+    for heavy_field in (
+        "question_revisions",
+        "question_sets",
+        "total_questions",
+        "random_tag_counts",
+        "states",
+        "districts",
+    ):
+        assert heavy_field not in test_data
 
 
 def test_get_tests_with_tag_random_count(
@@ -1185,7 +1189,14 @@ def test_get_tests_with_tag_random_count(
     assert any(item["description"] == test.description for item in data)
     assert any(item["time_limit"] == test.time_limit for item in data)
 
-    test_data = data[0]
+    # random tag details are omitted from the listing; fetch them from the detail endpoint
+    assert "random_tag_counts" not in data[0]
+    detail_response = client.get(
+        f"{settings.API_V1_STR}/test/{test.id}",
+        headers=get_user_superadmin_token,
+    )
+    assert detail_response.status_code == 200
+    test_data = detail_response.json()
     assert len(test_data["random_tag_counts"]) == 2
     first_random_tag = test_data["random_tag_counts"][0]
     assert first_random_tag["count"] == 3
