@@ -6768,10 +6768,14 @@ def test_create_test_with_subjective_question(
     )
 
     assert response.status_code == 200
-    data = response.json()
-    question_types = [
-        q.get("question_type") for q in data.get("question_revisions", [])
-    ]
+    # create returns a slim body; question details come from the detail endpoint
+    detail_response = client.get(
+        f"{settings.API_V1_STR}/test/{response.json()['id']}",
+        headers=get_user_superadmin_token,
+    )
+    assert detail_response.status_code == 200
+    data = detail_response.json()
+    question_types = [q["question_type"] for q in data["question_revisions"]]
     assert QuestionType.subjective in question_types
 
 
