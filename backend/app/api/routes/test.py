@@ -46,6 +46,7 @@ from app.models import (
     State,
     Test,
     TestCreate,
+    TestListPublic,
     TestPublic,
     TestPublicLimited,
     TestQuestion,
@@ -359,10 +360,8 @@ def check_test_ownership(
     return role
 
 
-def add_test_to_failure_list(
-    session: SessionDep, test: Test, failure_list: list[TestPublic]
-) -> None:
-    failure_list.append(build_test_public_response(session, test))
+def add_test_to_failure_list(test: Test, failure_list: list[TestListPublic]) -> None:
+    failure_list.append(build_test_list_public_response(test))
 
 
 def check_linked_question(session: SessionDep, test_id: int) -> bool:
@@ -845,14 +844,18 @@ def replace_test_question_membership(
     session.flush()
 
 
-def transform_tests_to_public(
-    session: SessionDep, tests: list[Test] | Any
-) -> list[TestPublic]:
-    """
-    Transform a list of Test objects to TestPublic objects with all nested relationships.
-    """
-    test_list: list[Test] = list(tests) if not isinstance(tests, list) else tests
-    return [build_test_public_response(session, test) for test in test_list]
+def build_test_list_public_response(test: Test) -> TestListPublic:
+    """Build the lightweight listing representation of a test (no question payloads)."""
+    return TestListPublic(
+        **test.model_dump(),
+        tags=test.tags or [],
+        status=_get_test_status(test),
+    )
+
+
+def transform_tests_to_list_public(tests: list[Test] | Any) -> list[TestListPublic]:
+    """Transform a page of Test objects to lightweight TestListPublic objects."""
+    return [build_test_list_public_response(test) for test in tests]
 
 
 def validate_test_time_config(
@@ -1041,7 +1044,7 @@ def create_test(
 # Get All Tests
 @router.get(
     "",
-    response_model=Page[TestPublic],
+    response_model=Page[TestListPublic],
     dependencies=[Depends(require_list_test_permission)],
 )
 def get_test(
@@ -1078,16 +1081,11 @@ def get_test(
     is_active: bool | None = None,
     my_tests: bool | None = None,
     permissions: list[str] = Depends(get_user_permissions),
-) -> Page[TestPublic]:
-    """List tests."""
+) -> Page[TestListPublic]:
+    """List tests (lightweight: no question payloads)."""
     query = (
         select(Test)
-        .options(
-            selectinload(Test.tags),  # type: ignore[arg-type]
-            selectinload(Test.question_revisions),  # type: ignore[arg-type]
-            selectinload(Test.states),  # type: ignore[arg-type]
-            selectinload(Test.districts),  # type: ignore[arg-type]
-        )
+        .options(selectinload(Test.tags))  # type: ignore[arg-type]
         .where(Test.organization_id == current_user.organization_id)
     )
 
@@ -1289,12 +1287,11 @@ def get_test(
         else:
             query = query.where(Test.created_by_id != current_user.id)
 
-    # let's get the tests with custom transformer
-    tests: Page[TestPublic] = paginate(
+    tests: Page[TestListPublic] = paginate(
         session,
         query,
         params,
-        transformer=lambda items: transform_tests_to_public(session, items),
+        transformer=transform_tests_to_list_public,
     )
 
     return tests
@@ -1768,7 +1765,7 @@ def bulk_delete_question(
 ) -> DeleteTest:
     """bulk delete test"""
     success_count = 0
-    failure_list: list[TestPublic] = []
+    failure_list: list[TestListPublic] = []
 
     current_user_org_id = current_user.organization_id
 
@@ -1797,13 +1794,13 @@ def bulk_delete_question(
             )
 
             if test.id is not None and check_linked_question(session, test.id):
-                add_test_to_failure_list(session, test, failure_list)
+                add_test_to_failure_list(test, failure_list)
             else:
                 session.delete(test)
                 success_count += 1
 
         except HTTPException:
-            add_test_to_failure_list(session, test, failure_list)
+            add_test_to_failure_list(test, failure_list)
 
     session.commit()
     return DeleteTest(
