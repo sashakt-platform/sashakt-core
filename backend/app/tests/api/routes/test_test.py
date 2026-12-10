@@ -3,11 +3,14 @@ from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from app.api.deps import SessionDep
+from app.api.routes.test import build_test_public_response
 from app.api.routes.utils import get_current_time
 from app.core.config import settings
 from app.models import (
@@ -52,6 +55,15 @@ from app.tests.utils.utils import (
     random_email,
     random_lower_string,
 )
+
+
+def fetch_test_detail(db: SessionDep, test_id: int) -> dict[str, Any]:
+    """POST/PUT /test return a slim body; build the full test (as GET /test/{id} does)."""
+    db.expire_all()
+    test = db.get(Test, test_id)
+    assert test is not None
+    data: dict[str, Any] = build_test_public_response(db, test).model_dump(mode="json")
+    return data
 
 
 def setup_data(
@@ -219,6 +231,7 @@ def test_create_test(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert data["name"] == payload["name"]
     assert data["description"] == payload["description"]
@@ -327,10 +340,13 @@ def test_create_test(
     assert "created_date" in data
     assert "modified_date" in data
     assert "tags" in data
-    assert "states" in data
     assert len(data["tags"]) == 2
-    assert len(data["states"]) == 2
-    assert len(data["question_revisions"]) == 2
+    # create returns a slim body; questions/locations come from the detail view
+    assert "states" not in data
+    assert "question_revisions" not in data
+    detail = fetch_test_detail(db, data["id"])
+    assert len(detail["states"]) == 2
+    assert len(detail["question_revisions"]) == 2
 
     test_tag_link = db.exec(select(TestTag).where(TestTag.test_id == data["id"])).all()
 
@@ -388,10 +404,10 @@ def test_create_test(
     assert "created_date" in data
     assert "modified_date" in data
     assert "tags" in data
-    assert "question_revisions" in data
     assert len(data["tags"]) == 0
-    assert len(data["question_revisions"]) == 0
-    assert len(data["states"]) == 0
+    detail = fetch_test_detail(db, data["id"])
+    assert len(detail["question_revisions"]) == 0
+    assert len(detail["states"]) == 0
 
     test_tag_link = db.exec(select(TestTag).where(TestTag.test_id == data["id"])).all()
 
@@ -464,6 +480,7 @@ def test_create_sectioned_test(
 
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["question_sets"] is not None
     assert len(data["question_sets"]) == 2
     assert [question_set["title"] for question_set in data["question_sets"]] == [
@@ -957,6 +974,7 @@ def test_create_test_with_random_tag_count(
     )
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
 
     assert len(data["random_tag_counts"]) == 2
     assert data["random_tag_counts"][0]["count"] == 3
@@ -2708,6 +2726,7 @@ def test_update_test(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert data["id"] == test.id
     assert data["name"] == payload["name"]
@@ -2880,6 +2899,7 @@ def test_update_test_add_then_remove_states(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert {state["id"] for state in data["states"]} == {state_a.id, state_b.id}
     assert (
@@ -2892,6 +2912,7 @@ def test_update_test_add_then_remove_states(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert data["states"] == []
     assert db.exec(select(TestState).where(TestState.test_id == test.id)).all() == []
@@ -2924,6 +2945,7 @@ def test_update_test_add_then_remove_districts(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert {district["id"] for district in data["districts"]} == {
         district_a.id,
@@ -2940,6 +2962,7 @@ def test_update_test_add_then_remove_districts(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert data["districts"] == []
     assert (
@@ -2973,6 +2996,7 @@ def test_update_test_adds_two_questions(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert {qr["id"] for qr in data["question_revisions"]} == {
         question_revision_one.id,
@@ -2986,6 +3010,191 @@ def test_update_test_adds_two_questions(
         question_revision_one.id,
         question_revision_two.id,
     }
+
+
+HEAVY_TEST_FIELDS = (
+    "question_revisions",
+    "question_sets",
+    "total_questions",
+    "random_tag_counts",
+    "states",
+    "districts",
+)
+
+
+def _create_flat_test_with_questions(
+    client: TestClient,
+    db: SessionDep,
+    headers: dict[str, str],
+    question_count: int,
+) -> tuple[int, list[int]]:
+    user_data = get_current_user_data(client, headers)
+    question_revision_ids = []
+    for _ in range(question_count):
+        question_revision = create_random_question_revision(db, user_id=user_data["id"])
+        assert question_revision.id is not None
+        question_revision_ids.append(question_revision.id)
+    response = client.post(
+        f"{settings.API_V1_STR}/test",
+        json={
+            "name": random_lower_string(),
+            "question_revision_ids": question_revision_ids,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    test_id: int = response.json()["id"]
+    return test_id, question_revision_ids
+
+
+def _test_question_rows(db: SessionDep, test_id: int) -> list[tuple[int, int]]:
+    """(TestQuestion.id, question_revision_id) pairs in stored order."""
+    db.expire_all()
+    rows = db.exec(
+        select(TestQuestion)
+        .where(TestQuestion.test_id == test_id)
+        .order_by(TestQuestion.id)  # type: ignore[arg-type]
+    ).all()
+    return [(row.id, row.question_revision_id) for row in rows if row.id is not None]
+
+
+def test_create_and_update_test_return_slim_response(
+    client: TestClient, db: SessionDep, get_user_superadmin_token: dict[str, str]
+) -> None:
+    tag = create_random_tag(db)
+    test_id, question_revision_ids = _create_flat_test_with_questions(
+        client, db, get_user_superadmin_token, question_count=2
+    )
+
+    update_response = client.put(
+        f"{settings.API_V1_STR}/test/{test_id}",
+        json={"tag_ids": [tag.id]},
+        headers=get_user_superadmin_token,
+    )
+    assert update_response.status_code == 200, update_response.text
+    update_data = update_response.json()
+    assert update_data["id"] == test_id
+    assert [t["id"] for t in update_data["tags"]] == [tag.id]
+    assert "status" in update_data
+    for heavy_field in HEAVY_TEST_FIELDS:
+        assert heavy_field not in update_data
+
+    create_response = client.post(
+        f"{settings.API_V1_STR}/test",
+        json={"name": random_lower_string(), "tag_ids": [tag.id]},
+        headers=get_user_superadmin_token,
+    )
+    assert create_response.status_code == 200, create_response.text
+    create_data = create_response.json()
+    assert [t["id"] for t in create_data["tags"]] == [tag.id]
+    for heavy_field in HEAVY_TEST_FIELDS:
+        assert heavy_field not in create_data
+
+    # full details are still available from the detail endpoint
+    detail = fetch_test_detail(db, test_id)
+    assert [qr["id"] for qr in detail["question_revisions"]] == question_revision_ids
+
+
+def test_update_test_unchanged_questions_keeps_existing_links(
+    client: TestClient, db: SessionDep, get_user_superadmin_token: dict[str, str]
+) -> None:
+    test_id, question_revision_ids = _create_flat_test_with_questions(
+        client, db, get_user_superadmin_token, question_count=3
+    )
+    rows_before = _test_question_rows(db, test_id)
+
+    response = client.put(
+        f"{settings.API_V1_STR}/test/{test_id}",
+        json={"question_revision_ids": question_revision_ids},
+        headers=get_user_superadmin_token,
+    )
+    assert response.status_code == 200, response.text
+
+    # no rows were deleted/re-inserted
+    assert _test_question_rows(db, test_id) == rows_before
+
+
+def test_update_test_remove_and_append_questions_is_incremental(
+    client: TestClient, db: SessionDep, get_user_superadmin_token: dict[str, str]
+) -> None:
+    test_id, question_revision_ids = _create_flat_test_with_questions(
+        client, db, get_user_superadmin_token, question_count=3
+    )
+    rows_before = _test_question_rows(db, test_id)
+    user_data = get_current_user_data(client, get_user_superadmin_token)
+    new_question_revision = create_random_question_revision(db, user_id=user_data["id"])
+    assert new_question_revision.id is not None
+
+    # drop the middle question, append a new one at the end
+    requested_ids = [
+        question_revision_ids[0],
+        question_revision_ids[2],
+        new_question_revision.id,
+    ]
+    response = client.put(
+        f"{settings.API_V1_STR}/test/{test_id}",
+        json={"question_revision_ids": requested_ids},
+        headers=get_user_superadmin_token,
+    )
+    assert response.status_code == 200, response.text
+
+    rows_after = _test_question_rows(db, test_id)
+    assert [revision_id for _, revision_id in rows_after] == requested_ids
+    # kept questions keep their original link rows
+    assert rows_after[0] == rows_before[0]
+    assert rows_after[1] == rows_before[2]
+
+    detail = fetch_test_detail(db, test_id)
+    assert [qr["id"] for qr in detail["question_revisions"]] == requested_ids
+
+
+def test_update_test_reordered_questions_follow_requested_order(
+    client: TestClient, db: SessionDep, get_user_superadmin_token: dict[str, str]
+) -> None:
+    test_id, question_revision_ids = _create_flat_test_with_questions(
+        client, db, get_user_superadmin_token, question_count=3
+    )
+    requested_ids = list(reversed(question_revision_ids))
+
+    response = client.put(
+        f"{settings.API_V1_STR}/test/{test_id}",
+        json={"question_revision_ids": requested_ids},
+        headers=get_user_superadmin_token,
+    )
+    assert response.status_code == 200, response.text
+
+    rows_after = _test_question_rows(db, test_id)
+    assert [revision_id for _, revision_id in rows_after] == requested_ids
+    detail = fetch_test_detail(db, test_id)
+    assert [qr["id"] for qr in detail["question_revisions"]] == requested_ids
+
+
+def test_update_test_failure_after_tag_sync_does_not_persist_tags(
+    client: TestClient, db: SessionDep, get_user_superadmin_token: dict[str, str]
+) -> None:
+    """A PUT is all-or-nothing: tag links synced earlier in the request must not be
+    committed if a later step fails (here: a district id that violates the FK)."""
+    tag = create_random_tag(db)
+    test_id, _ = _create_flat_test_with_questions(
+        client, db, get_user_superadmin_token, question_count=1
+    )
+    assert db.exec(select(TestTag).where(TestTag.test_id == test_id)).all() == []
+
+    # tags are synced first, then districts; the district insert fails on flush
+    with pytest.raises(IntegrityError):
+        client.put(
+            f"{settings.API_V1_STR}/test/{test_id}",
+            json={"tag_ids": [tag.id], "district_ids": [999_999_999]},
+            headers=get_user_superadmin_token,
+        )
+
+    # discard the failed request's (uncommitted) work
+    db.rollback()
+
+    assert db.exec(select(TestTag).where(TestTag.test_id == test_id)).all() == []
+    assert (
+        db.exec(select(TestDistrict).where(TestDistrict.test_id == test_id)).all() == []
+    )
 
 
 def test_update_test_partial_put_keeps_state_tag_district(
@@ -3021,6 +3230,7 @@ def test_update_test_partial_put_keeps_state_tag_district(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert {s["id"] for s in data["states"]} == {state.id}
     assert {t["id"] for t in data["tags"]} == {tag.id}
@@ -3037,6 +3247,7 @@ def test_update_test_partial_put_keeps_state_tag_district(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert {s["id"] for s in data["states"]} == {state.id}
     assert {t["id"] for t in data["tags"]} == {tag.id}
@@ -3062,6 +3273,7 @@ def test_update_test_partial_put_keeps_state_tag_district(
     )
     data = response.json()
     assert response.status_code == 200
+    data = fetch_test_detail(db, data["id"])
     assert data["time_limit"] == 45
     assert {s["id"] for s in data["states"]} == {state.id}
     assert {t["id"] for t in data["tags"]} == {tag.id}
@@ -3111,6 +3323,7 @@ def test_update_test_adds_random_tag_count(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert len(data["random_tag_counts"]) == 2
     assert data["random_tag_counts"][0]["tag"]["id"] == tag_one.id
@@ -3276,11 +3489,11 @@ def test_update_test_blocks_membership_changes_after_candidate_test_exists(
 
     response = client.put(
         f"{settings.API_V1_STR}/test/{test.id}",
+        # name is allowed after an attempt, so the 409 can only come from
+        # the question membership change
         json={
             "name": test.name,
-            "is_template": False,
             "question_revision_ids": [question_revision_two.id],
-            "locale": "en-US",
         },
         headers=get_user_superadmin_token,
     )
@@ -3290,6 +3503,14 @@ def test_update_test_blocks_membership_changes_after_candidate_test_exists(
         response.json()["detail"]
         == "This test cannot be updated because candidates have already attempted it."
     )
+    # the stored questions are untouched
+    db.expire_all()
+    test_questions = db.exec(
+        select(TestQuestion).where(TestQuestion.test_id == test.id)
+    ).all()
+    assert [tq.question_revision_id for tq in test_questions] == [
+        question_revision_one.id
+    ]
 
 
 def test_update_test_blocks_pause_timer_changes_after_candidate_test_exists(
@@ -3460,6 +3681,7 @@ def test_update_test_allows_only_permitted_fields_after_candidate_test_exists(
 
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["name"] == new_name
     assert data["description"] == new_description
     assert [state["id"] for state in data["states"]] == [stata_a.id]
@@ -3525,6 +3747,7 @@ def test_update_test_can_replace_flat_membership_with_question_sets(
 
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["question_sets"] is not None
     assert [question_set["title"] for question_set in data["question_sets"]] == [
         "Physics",
@@ -6631,6 +6854,7 @@ def test_random_questions_valid_case(
     )
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["random_questions"] is True
     assert data["no_of_random_questions"] == 2
     assert len(data["question_revisions"]) == 2
@@ -7049,6 +7273,7 @@ def test_default_marks_level_question(
         headers=get_user_superadmin_token,
     )
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert response.status_code == 200
     assert data["marks_level"] == "question"
     assert len(data["question_revisions"]) == 2
@@ -7249,6 +7474,7 @@ def test_mapping_test_with_district(
     )
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["name"] == test_payload["name"]
     assert data["description"] == test_payload["description"]
 
@@ -7298,6 +7524,7 @@ def test_mapping_test_with_district(
     )
     assert response.status_code == 200
     updated_data = response.json()
+    updated_data = fetch_test_detail(db, updated_data["id"])
     assert updated_data["name"] == test_payload["name"]
     assert updated_data["description"] == test_payload["description"]
     assert len(updated_data["districts"]) == 2
@@ -9125,6 +9352,7 @@ def test_district_user_cannot_modify_out_of_scope_test(
 
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["districts"] is not None
     test_id = data["id"]
 
@@ -9136,6 +9364,7 @@ def test_district_user_cannot_modify_out_of_scope_test(
 
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["districts"] is not None
 
     test_payload_district_2 = {
@@ -9158,6 +9387,7 @@ def test_district_user_cannot_modify_out_of_scope_test(
 
     assert response.status_code == 200
     data = response.json()
+    data = fetch_test_detail(db, data["id"])
     assert data["districts"] is not None
     test_id = data["id"]
 
