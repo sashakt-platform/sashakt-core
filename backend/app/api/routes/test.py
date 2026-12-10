@@ -46,6 +46,7 @@ from app.models import (
     State,
     Test,
     TestCreate,
+    TestListPublic,
     TestPublic,
     TestPublicLimited,
     TestQuestion,
@@ -359,10 +360,8 @@ def check_test_ownership(
     return role
 
 
-def add_test_to_failure_list(
-    session: SessionDep, test: Test, failure_list: list[TestPublic]
-) -> None:
-    failure_list.append(build_test_public_response(session, test))
+def add_test_to_failure_list(test: Test, failure_list: list[TestListPublic]) -> None:
+    failure_list.append(build_test_list_public_response(test))
 
 
 def check_linked_question(session: SessionDep, test_id: int) -> bool:
@@ -709,19 +708,17 @@ def validate_test_membership_payload(
     )
 
     if expected_revision_ids:
-        question_revisions = session.exec(
-            select(QuestionRevision).where(
-                col(QuestionRevision.id).in_(expected_revision_ids)
-            )
-        ).all()
-        question_revisions_by_id = {
-            question_revision.id: question_revision
-            for question_revision in question_revisions
-            if question_revision.id is not None
+        # Only id + is_mandatory are needed; avoid loading full revision rows.
+        is_mandatory_by_id: dict[int, bool] = {
+            question_revision_id: is_mandatory
+            for question_revision_id, is_mandatory in session.exec(
+                select(QuestionRevision.id, QuestionRevision.is_mandatory).where(
+                    col(QuestionRevision.id).in_(expected_revision_ids)
+                )
+            ).all()
+            if question_revision_id is not None
         }
-        missing_revision_ids = set(expected_revision_ids) - set(
-            question_revisions_by_id
-        )
+        missing_revision_ids = set(expected_revision_ids) - set(is_mandatory_by_id)
         if missing_revision_ids:
             raise HTTPException(
                 status_code=404,
@@ -731,7 +728,7 @@ def validate_test_membership_payload(
             mandatory_question_count = sum(
                 1
                 for question_revision_id in question_set.question_revision_ids
-                if question_revisions_by_id[question_revision_id].is_mandatory
+                if is_mandatory_by_id[question_revision_id]
             )
             if mandatory_question_count > question_set.max_questions_allowed_to_attempt:
                 raise HTTPException(
@@ -793,16 +790,14 @@ def replace_test_question_membership(
     question_revision_ids: list[int],
     question_sets: list[QuestionSetCreate | QuestionSetUpdate],
 ) -> None:
-    test_id = get_persisted_test_id(test)
-    if test_has_candidate_tests(session, test_id):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This test cannot be updated because candidates have already attempted it."
-            ),
-        )
+    """Delete all question links/sets of a test and recreate them from the payload.
 
-    for test_question in get_test_question_links(session, test_id):
+    Callers are responsible for ensuring no candidate has attempted the test.
+    """
+    test_id = get_persisted_test_id(test)
+    for test_question in session.exec(
+        select(TestQuestion).where(TestQuestion.test_id == test_id)
+    ).all():
         session.delete(test_question)
 
     for question_set in get_test_question_sets(session, test_id):
@@ -845,14 +840,92 @@ def replace_test_question_membership(
     session.flush()
 
 
-def transform_tests_to_public(
-    session: SessionDep, tests: list[Test] | Any
-) -> list[TestPublic]:
+def update_test_question_membership(
+    session: SessionDep,
+    *,
+    test: Test,
+    question_revision_ids: list[int],
+    question_sets: list[QuestionSetCreate | QuestionSetUpdate],
+) -> None:
+    """Apply a question membership update, writing only what changed when possible.
+
+    Question order is the insertion order of TestQuestion rows, so for flat
+    (non-sectioned) tests:
+    - unchanged order and membership -> no-op;
+    - only removals and/or new questions appended at the end -> delete/insert those links;
+    - anything else (reordering, sections involved) -> full replace.
+
+    Callers are responsible for ensuring no candidate has attempted the test.
     """
-    Transform a list of Test objects to TestPublic objects with all nested relationships.
-    """
-    test_list: list[Test] = list(tests) if not isinstance(tests, list) else tests
-    return [build_test_public_response(session, test) for test in test_list]
+    test_id = get_persisted_test_id(test)
+    has_existing_question_sets = bool(
+        session.scalar(select(exists().where(col(QuestionSet.test_id) == test_id)))
+    )
+    if question_sets or has_existing_question_sets:
+        replace_test_question_membership(
+            session,
+            test=test,
+            question_revision_ids=question_revision_ids,
+            question_sets=question_sets,
+        )
+        return
+
+    existing_links = list(
+        session.exec(
+            select(TestQuestion)
+            .where(TestQuestion.test_id == test_id)
+            .order_by(col(TestQuestion.id))
+        ).all()
+    )
+    existing_ids = [link.question_revision_id for link in existing_links]
+    if existing_ids == question_revision_ids:
+        return
+
+    requested_ids = set(question_revision_ids)
+    existing_id_set = set(existing_ids)
+    kept_ids = [
+        question_revision_id
+        for question_revision_id in existing_ids
+        if question_revision_id in requested_ids
+    ]
+    added_ids = [
+        question_revision_id
+        for question_revision_id in question_revision_ids
+        if question_revision_id not in existing_id_set
+    ]
+    if kept_ids + added_ids != question_revision_ids:
+        # Reordered: TestQuestion ids define order, so rebuild the links.
+        replace_test_question_membership(
+            session,
+            test=test,
+            question_revision_ids=question_revision_ids,
+            question_sets=[],
+        )
+        return
+
+    for link in existing_links:
+        if link.question_revision_id not in requested_ids:
+            session.delete(link)
+    session.flush()
+    for question_revision_id in added_ids:
+        session.add(
+            TestQuestion(test_id=test_id, question_revision_id=question_revision_id)
+        )
+    session.flush()
+
+
+def build_test_list_public_response(test: Test) -> TestListPublic:
+    """Build the lightweight listing representation of a test (no question payloads)."""
+    return TestListPublic(
+        **test.model_dump(),
+        tags=test.tags or [],
+        status=_get_test_status(test),
+    )
+
+
+def transform_tests_to_list_public(tests: list[Test] | Any) -> list[TestListPublic]:
+    """Transform a page of Test objects to lightweight TestListPublic objects."""
+    return [build_test_list_public_response(test) for test in tests]
 
 
 def validate_test_time_config(
@@ -947,15 +1020,15 @@ def get_public_test_info(test_uuid: str, session: SessionDep) -> TestPublicLimit
 # Create a Test
 @router.post(
     "",
-    response_model=TestPublic,
+    response_model=TestListPublic,
     dependencies=[Depends(require_create_test_permission)],
 )
 def create_test(
     test_create: TestCreate,
     session: SessionDep,
     current_user: CurrentUser,
-) -> TestPublic:
-    """Create a new test."""
+) -> TestListPublic:
+    """Create a new test. Returns a lightweight representation; use GET /test/{id} for full details."""
     question_revision_ids, question_sets = validate_test_membership_payload(
         session,
         question_revision_ids=test_create.question_revision_ids or [],
@@ -1035,13 +1108,13 @@ def create_test(
     session.commit()
     session.refresh(test)
 
-    return build_test_public_response(session, test)
+    return build_test_list_public_response(test)
 
 
 # Get All Tests
 @router.get(
     "",
-    response_model=Page[TestPublic],
+    response_model=Page[TestListPublic],
     dependencies=[Depends(require_list_test_permission)],
 )
 def get_test(
@@ -1078,16 +1151,11 @@ def get_test(
     is_active: bool | None = None,
     my_tests: bool | None = None,
     permissions: list[str] = Depends(get_user_permissions),
-) -> Page[TestPublic]:
-    """List tests."""
+) -> Page[TestListPublic]:
+    """List tests (lightweight: no question payloads)."""
     query = (
         select(Test)
-        .options(
-            selectinload(Test.tags),  # type: ignore[arg-type]
-            selectinload(Test.question_revisions),  # type: ignore[arg-type]
-            selectinload(Test.states),  # type: ignore[arg-type]
-            selectinload(Test.districts),  # type: ignore[arg-type]
-        )
+        .options(selectinload(Test.tags))  # type: ignore[arg-type]
         .where(Test.organization_id == current_user.organization_id)
     )
 
@@ -1289,12 +1357,11 @@ def get_test(
         else:
             query = query.where(Test.created_by_id != current_user.id)
 
-    # let's get the tests with custom transformer
-    tests: Page[TestPublic] = paginate(
+    tests: Page[TestListPublic] = paginate(
         session,
         query,
         params,
-        transformer=lambda items: transform_tests_to_public(session, items),
+        transformer=transform_tests_to_list_public,
     )
 
     return tests
@@ -1487,7 +1554,7 @@ def sync_test_link_ids(
             for related_id in add_ids
         )
 
-    session.commit()
+    session.flush()
 
 
 @router.get(
@@ -1549,7 +1616,7 @@ def export_candidate_report(
 
 @router.put(
     "/{test_id}",
-    response_model=TestPublic,
+    response_model=TestListPublic,
 )
 def update_test(
     test_id: int,
@@ -1557,8 +1624,11 @@ def update_test(
     session: SessionDep,
     current_user: CurrentUser,
     test: Test = Depends(require_test_type_permission("update")),
-) -> TestPublic:
-    """Update a test."""
+) -> TestListPublic:
+    """Update a test. Only fields sent in the request are changed.
+
+    Returns a lightweight representation; use GET /test/{id} for full details.
+    """
     check_test_ownership(session, current_user, test)
 
     disallowed_fields_requested = test_update.model_fields_set - (
@@ -1604,42 +1674,49 @@ def update_test(
             else test.time_limit
         )
         validate_test_time_config(start_time, end_time, time_limit)
-    existing_test_questions = get_test_question_links(session, test_id)
-    existing_question_sets = get_test_question_sets(session, test_id)
-    effective_question_revision_ids = (
-        [
-            test_question.question_revision_id
-            for test_question in existing_test_questions
-        ]
-        if not membership_update_requested
-        else (
-            question_revision_ids
-            if not question_sets
-            else [
-                question_revision_id
-                for question_set in question_sets
-                for question_revision_id in question_set.question_revision_ids
-            ]
+
+    effective_random_questions = (
+        test_update.random_questions
+        if "random_questions" in test_update.model_fields_set
+        else test.random_questions
+    )
+    # Random-question validation is a no-op when random questions are off, so only
+    # load the stored membership when it is actually needed.
+    if effective_random_questions:
+        if membership_update_requested:
+            effective_question_revision_ids = (
+                question_revision_ids
+                if not question_sets
+                else [
+                    question_revision_id
+                    for question_set in question_sets
+                    for question_revision_id in question_set.question_revision_ids
+                ]
+            )
+            question_sets_present = bool(question_sets)
+        else:
+            effective_question_revision_ids = list(
+                session.exec(
+                    select(TestQuestion.question_revision_id).where(
+                        TestQuestion.test_id == test_id
+                    )
+                ).all()
+            )
+            question_sets_present = bool(
+                session.scalar(
+                    select(exists().where(col(QuestionSet.test_id) == test_id))
+                )
+            )
+        validate_random_question_config(
+            random_questions=effective_random_questions,
+            no_of_random_questions=(
+                test_update.no_of_random_questions
+                if "no_of_random_questions" in test_update.model_fields_set
+                else test.no_of_random_questions
+            ),
+            question_revision_ids=effective_question_revision_ids,
+            question_sets_present=question_sets_present,
         )
-    )
-    validate_random_question_config(
-        random_questions=(
-            test_update.random_questions
-            if "random_questions" in test_update.model_fields_set
-            else test.random_questions
-        ),
-        no_of_random_questions=(
-            test_update.no_of_random_questions
-            if "no_of_random_questions" in test_update.model_fields_set
-            else test.no_of_random_questions
-        ),
-        question_revision_ids=effective_question_revision_ids,
-        question_sets_present=(
-            bool(existing_question_sets)
-            if not membership_update_requested
-            else bool(question_sets)
-        ),
-    )
 
     # Updating Tags
     if "tag_ids" in test_update.model_fields_set:
@@ -1653,7 +1730,9 @@ def update_test(
         )
 
     if membership_update_requested:
-        replace_test_question_membership(
+        # Membership fields are not in TEST_FIELDS_UPDATABLE_AFTER_CANDIDATE_ATTEMPT,
+        # so the candidate-attempt check above has already run.
+        update_test_question_membership(
             session,
             test=test,
             question_revision_ids=question_revision_ids,
@@ -1708,7 +1787,7 @@ def update_test(
     session.commit()
     session.refresh(test)
 
-    return build_test_public_response(session, test)
+    return build_test_list_public_response(test)
 
 
 @router.patch(
@@ -1768,7 +1847,7 @@ def bulk_delete_question(
 ) -> DeleteTest:
     """bulk delete test"""
     success_count = 0
-    failure_list: list[TestPublic] = []
+    failure_list: list[TestListPublic] = []
 
     current_user_org_id = current_user.organization_id
 
@@ -1797,13 +1876,13 @@ def bulk_delete_question(
             )
 
             if test.id is not None and check_linked_question(session, test.id):
-                add_test_to_failure_list(session, test, failure_list)
+                add_test_to_failure_list(test, failure_list)
             else:
                 session.delete(test)
                 success_count += 1
 
         except HTTPException:
-            add_test_to_failure_list(session, test, failure_list)
+            add_test_to_failure_list(test, failure_list)
 
     session.commit()
     return DeleteTest(

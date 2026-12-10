@@ -166,6 +166,7 @@ from .test import (
     TestDistrict,
     TestLink,
     TestLinkPublic,
+    TestListPublic,
     TestPublic,
     TestPublicLimited,
     TestQuestion,
@@ -237,6 +238,7 @@ __all__ = [
     "BlockUpdate",
     "Test",
     "TestCreate",
+    "TestListPublic",
     "TestPublic",
     "TestPublicLimited",
     "TestUpdate",
@@ -358,6 +360,7 @@ QuestionSetCandidatePublic.model_rebuild()
 QuestionSetPublic.model_rebuild()
 TestCandidatePublic.model_rebuild()
 TestPublic.model_rebuild()
+TestListPublic.model_rebuild()
 TestPublicLimited.model_rebuild()
 UserPublic.model_rebuild()
 UserPublicMe.model_rebuild()
