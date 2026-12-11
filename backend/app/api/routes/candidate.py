@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import and_, col, not_, select
 
 from app.api.deps import CurrentUser, SessionDep, permission_dependency
@@ -890,6 +891,9 @@ def _get_or_create_external_candidate(
     if candidate is not None:
         if external_attributes is not None:
             candidate.external_attributes = external_attributes
+            # JSON compares with ==, so {"x": True} -> {"x": 1} would look
+            # unchanged and never be written. Flag it so every refresh persists.
+            flag_modified(candidate, "external_attributes")
             session.add(candidate)
         return candidate
 
