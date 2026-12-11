@@ -16824,6 +16824,64 @@ def test_external_provision_stores_and_refreshes_attributes(
     assert stored(third_uuid) == {"name": "Asha Kumari", "display_id": "STU-1"}
 
 
+def test_external_provision_persists_attribute_type_change(
+    client: TestClient, db: SessionDep
+) -> None:
+    """A refresh that only changes a value's JSON type is still written.
+
+    {"enrolled": True} == {"enrolled": 1} in Python, so without flagging the
+    column as modified the second launch would be silently skipped.
+    """
+    org = Organization(name=random_lower_string())
+    db.add(org)
+    db.commit()
+    db.refresh(org)
+    assert org.id is not None
+    enable_external_org_login(db, organization_id=org.id)
+
+    user = create_random_user(db, organization_id=org.id)
+    assert user.id is not None
+    test = Test(
+        name=random_lower_string(),
+        created_by_id=user.id,
+        is_active=True,
+        organization_id=org.id,
+    )
+    db.add(test)
+    db.commit()
+    db.refresh(test)
+    test_link = get_test_link(db, test_id=test.id, admin_id=user.id)
+    token_headers = authentication_token_from_email(
+        client=client, email=user.email, db=db
+    )
+
+    def provision(attributes: dict[str, Any]) -> str:
+        response = client.post(
+            f"{settings.API_V1_STR}/candidate/external/provision",
+            json={
+                "test_link_uuid": test_link.uuid,
+                "external_identifier": "375225",
+                "external_attributes": attributes,
+            },
+            headers=token_headers,
+        )
+        assert response.status_code == 200
+        candidate_uuid: str = response.json()["candidate_uuid"]
+        return candidate_uuid
+
+    provision({"enrolled": True})
+    candidate_uuid = provision({"enrolled": 1})
+
+    candidate = db.exec(
+        select(Candidate).where(Candidate.identity == uuid.UUID(candidate_uuid))
+    ).one()
+    db.refresh(candidate)
+    assert candidate.external_attributes is not None
+    value = candidate.external_attributes["enrolled"]
+    assert value == 1
+    assert type(value) is int
+
+
 def test_external_provision_without_attributes_stores_none(
     client: TestClient, db: SessionDep
 ) -> None:
