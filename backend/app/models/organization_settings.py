@@ -372,6 +372,32 @@ class ThemeSetting(BaseModel):
         return self
 
 
+ThemeWarningCode = Literal[
+    "primary_low_contrast_on_white",
+    "primary_low_contrast",
+    "secondary_low_contrast",
+    "accent_low_contrast",
+    "dark_low_contrast",
+]
+
+
+class ThemeWarning(BaseModel):
+    code: ThemeWarningCode
+    message: str
+
+
+class ThemeGeneratedShades(BaseModel):
+    secondary: str
+    accent: str
+    dark: str
+
+
+class ThemePreview(BaseModel):
+    tokens: dict[str, str]
+    generated: ThemeGeneratedShades
+    warnings: list[ThemeWarning]
+
+
 class OrganizationSettingsPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -494,6 +520,7 @@ class OrganizationSettingsPublic(SQLModel):
     id: int | None
     organization_id: int
     settings: OrganizationSettingsPayload
+    resolved_theme: dict[str, str] = Field(default_factory=dict)
     created_date: datetime | None
     modified_date: datetime | None
 

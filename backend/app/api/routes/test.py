@@ -88,6 +88,7 @@ from app.services.organization_settings_mapper import (
     fixed_overrides_for_test,
     get_effective_test_flags,
 )
+from app.services.organization_theme import resolve_theme_for_org
 
 router = APIRouter(prefix="/test", tags=["Test"])
 
@@ -1010,6 +1011,7 @@ def get_public_test_info(test_uuid: str, session: SessionDep) -> TestPublicLimit
         ),
         form=form_public,
         nomenclature=nomenclature,
+        theme=resolve_theme_for_org(session, test.organization_id),
         link=test_uuid,
         blocks_anonymous_start=crud_settings.blocks_anonymous_starts(
             session=session, organization_id=test.organization_id

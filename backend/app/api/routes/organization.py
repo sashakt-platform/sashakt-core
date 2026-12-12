@@ -36,6 +36,7 @@ from app.models.organization import OrganizationPublicMinimal
 from app.models.question import QuestionLocation
 from app.models.test import TestDistrict, TestState
 from app.models.user import UserDistrict, UserState
+from app.services.organization_theme import resolve_theme_for_org
 
 router = APIRouter(prefix="/organization", tags=["Organization"])
 
@@ -533,4 +534,5 @@ def get_public_organization_by_shortcode(
         name=organization.name,
         logo=get_absolute_logo_url(organization.logo),
         shortcode=organization.shortcode,
+        theme=resolve_theme_for_org(session, organization.id),
     )
