@@ -151,6 +151,8 @@ def update_organization_settings(
     # (the field's default would otherwise disable it) while saving other settings.
     if "external_login" not in payload.settings.model_fields_set:
         payload.settings.external_login = current_payload.external_login
+    if "theme" not in payload.settings.model_fields_set:
+        payload.settings.theme = current_payload.theme
 
     row = crud_settings.upsert(
         session=session,
