@@ -97,3 +97,4 @@ class OrganizationPublicMinimal(SQLModel):
     name: str
     logo: str | None = None
     shortcode: str
+    theme: dict[str, str] = Field(default_factory=dict)

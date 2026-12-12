@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, time
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -13,7 +14,7 @@ if TYPE_CHECKING:
     from app.models.organization import Organization
 
 
-ORGANIZATION_SETTINGS_SCHEMA_VERSION = 6
+ORGANIZATION_SETTINGS_SCHEMA_VERSION = 7
 
 
 NOMENCLATURE_DEFAULTS: dict[str, str] = {
@@ -39,6 +40,8 @@ NOMENCLATURE_DEFAULTS: dict[str, str] = {
 }
 
 MAX_NOMENCLATURE_LABEL_LEN = 50
+
+HEX_COLOR_PATTERN = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
 AnswerReviewOption = Literal[
@@ -329,6 +332,72 @@ class CompletionMessageSetting(BaseModel):
     )
 
 
+class ThemeValue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    primary: str | None = None
+    secondary: str | None = None
+    accent: str | None = None
+    dark: str | None = None
+
+    @field_validator("*")
+    @classmethod
+    def _validate_hex(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if v == "":
+            return None
+        if not HEX_COLOR_PATTERN.match(v):
+            raise ValueError("Color must be a hex value like #4F46E5")
+        return v.upper()
+
+
+class ThemeSetting(BaseModel):
+    """
+    - mode="default": Sashakt colors; value is ignored for rendering.
+    - mode="custom": primary is required; secondary/accent/dark are optional
+      overrides of the shades generated from primary.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["default", "custom"] = "default"
+    value: ThemeValue = PydanticField(default_factory=ThemeValue)
+
+    @model_validator(mode="after")
+    def _primary_required_when_custom(self) -> Self:
+        if self.mode == "custom" and self.value.primary is None:
+            raise ValueError("theme.value.primary is required when mode is custom")
+        return self
+
+
+ThemeWarningCode = Literal[
+    "primary_low_contrast_on_white",
+    "primary_low_contrast",
+    "secondary_low_contrast",
+    "accent_low_contrast",
+    "dark_low_contrast",
+]
+
+
+class ThemeWarning(BaseModel):
+    code: ThemeWarningCode
+    message: str
+
+
+class ThemeGeneratedShades(BaseModel):
+    secondary: str
+    accent: str
+    dark: str
+
+
+class ThemePreview(BaseModel):
+    tokens: dict[str, str]
+    generated: ThemeGeneratedShades
+    warnings: list[ThemeWarning]
+
+
 class OrganizationSettingsPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -361,6 +430,7 @@ class OrganizationSettingsPayload(BaseModel):
     completion_message: CompletionMessageSetting = PydanticField(
         default_factory=CompletionMessageSetting
     )
+    theme: ThemeSetting = PydanticField(default_factory=ThemeSetting)
 
     @field_validator("version")
     @classmethod
@@ -411,6 +481,7 @@ def default_organization_settings() -> OrganizationSettingsPayload:
         analytics_link=AnalyticsLinkSetting(),
         pre_test_instructions=PreTestInstructionsSetting(),
         completion_message=CompletionMessageSetting(),
+        theme=ThemeSetting(),
     )
 
 
@@ -449,6 +520,7 @@ class OrganizationSettingsPublic(SQLModel):
     id: int | None
     organization_id: int
     settings: OrganizationSettingsPayload
+    resolved_theme: dict[str, str] = Field(default_factory=dict)
     created_date: datetime | None
     modified_date: datetime | None
 
