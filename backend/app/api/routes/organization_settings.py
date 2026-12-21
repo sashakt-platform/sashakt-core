@@ -18,7 +18,10 @@ from app.models.organization_settings import (
     OrganizationSettingsPayload,
     OrganizationSettingsPublic,
     OrganizationSettingsUpdate,
+    ThemePreview,
+    ThemeValue,
 )
+from app.services.organization_theme import build_theme_preview, resolve_theme
 
 router = APIRouter(prefix="/organization", tags=["Organization Settings"])
 
@@ -82,6 +85,7 @@ def _to_public(row: OrganizationSettings) -> OrganizationSettingsPublic:
         id=row.id,
         organization_id=row.organization_id,
         settings=payload,
+        resolved_theme=resolve_theme(payload),
         created_date=row.created_date,
         modified_date=row.modified_date,
     )
@@ -115,6 +119,32 @@ def get_organization_settings(
     ):
         public.settings.analytics_link.value.url = None
     return public
+
+
+@router.post(
+    "/{organization_id}/theme/preview",
+    response_model=ThemePreview,
+)
+def preview_organization_theme(
+    organization_id: int,
+    value: ThemeValue,
+    session: SessionDep,
+    current_user: CurrentUser,
+    permissions: list[str] = Depends(get_user_permissions),
+) -> ThemePreview:
+    """Resolve theme colors for the given brand color without saving them."""
+    _get_active_organization(session=session, organization_id=organization_id)
+    _ensure_read_scope(
+        current_user=current_user,
+        permissions=permissions,
+        organization_id=organization_id,
+    )
+    if value.primary is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="primary is required",
+        )
+    return build_theme_preview(value)
 
 
 @router.put(
@@ -151,6 +181,8 @@ def update_organization_settings(
     # (the field's default would otherwise disable it) while saving other settings.
     if "external_login" not in payload.settings.model_fields_set:
         payload.settings.external_login = current_payload.external_login
+    if "theme" not in payload.settings.model_fields_set:
+        payload.settings.theme = current_payload.theme
 
     row = crud_settings.upsert(
         session=session,
